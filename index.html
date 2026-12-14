@@ -8,7 +8,7 @@
 <!-- Only the PeerJS signaling server and the two script CDNs are reachable. If you self-host PeerJS, add your host to connect-src.
      The inline script is pinned by its SHA-256 hash. If you edit the script, the page will refuse to run until you replace the hash below
      with the one the browser console prints in the blocked-script error. 'unsafe-inline' is only a fallback for very old browsers, which ignore hashes. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-3Ebd4pb2TrZgDlb6FOrGlgZi+knYlA4pVyZL4w7TceA=' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'unsafe-inline'; img-src data:; connect-src https://0.peerjs.com wss://0.peerjs.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-xVsbtL13wJkGlKNRMGAw/IVcgqK/ozJEzb+YJgxi9sc=' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'unsafe-inline'; img-src data:; connect-src https://0.peerjs.com wss://0.peerjs.com; base-uri 'none'; form-action 'none'">
 <title>Handoff</title>
 <style>
 :root {
@@ -171,7 +171,7 @@ footer .row { display: flex; flex-wrap: wrap; gap: .2rem 1rem; }
                 <button id="pc-send" class="btn primary big" type="button" disabled>Send text above</button>
                 <button id="pc-pick" class="btn big" type="button" disabled>Choose files to send</button>
                 <input id="pc-files" type="file" multiple hidden>
-                <p class="hint">Files up to <span id="pc-limit"></span> each. You can also drop files anywhere on this page.</p>
+                <p class="hint">Any file size. The other device has to accept each file first. You can also drop files anywhere on this page.</p>
             </div>
             <ol id="pc-sent" class="sent"></ol>
         </div>
@@ -186,14 +186,14 @@ footer .row { display: flex; flex-wrap: wrap; gap: .2rem 1rem; }
             <button id="send" class="btn big" type="button" disabled>Send text above</button>
             <button id="pick" class="btn big" type="button" disabled>Choose files to send</button>
             <input id="files" type="file" multiple hidden>
-            <p class="hint">Files up to <span id="limit"></span> each. You can also drop files anywhere on this page.</p>
+            <p class="hint">Any file size. The other device has to accept each file first. You can also drop files anywhere on this page.</p>
         </div>
         <ol id="sent" class="sent"></ol>
         <div id="tx-inbox"></div>
     </section>
 
     <footer>
-        <p>Nothing is saved on either device: no cookies, no local storage, no history of what you send. Everything lives in memory and is wiped when you close or leave this page. Your PC creates a fresh ECDH P-256 key pair for every pairing code and your phone creates a new one for every connection, and the pairing code is used up the first time a phone connects. Either device can send text and files to the other, and anything received stays hidden until you press Show. Text and files are sealed with AES-256-GCM using keys only your two devices can derive, so someone who can read the HTTPS traffic to the pairing server still can’t read your data. Before anything is sent, both devices check TLS, DTLS and the key exchange. If any check fails, transfers are blocked. The PeerJS server only helps the devices find each other.</p>
+        <p>Nothing is saved on either device: no cookies, no local storage, no history of what you send. Everything lives in memory and is wiped when you close or leave this page. Your PC creates a fresh ECDH P-256 key pair for every pairing code and your phone creates a new one for every connection, and the pairing code is used up the first time a phone connects. Either device can send text and files to the other and clear everything on both devices. A file is only sent after the receiving device accepts it, and it is streamed to disk (a place you choose, or the browser’s private temporary storage) so there is no size limit. Anything received stays hidden until you press Show. Text and files are sealed with AES-256-GCM using keys only your two devices can derive, so someone who can read the HTTPS traffic to the pairing server still can’t read your data. Before anything is sent, both devices check TLS, DTLS and the key exchange. If any check fails, transfers are blocked. The PeerJS server only helps the devices find each other.</p>
         <div class="row">
             <button id="rotate" class="btn quiet" type="button" hidden>New pairing code</button>
             <button id="forget" class="btn quiet" type="button" hidden>Disconnect and wipe</button>
@@ -227,8 +227,8 @@ const CONFIG = {
         // { urls: 'turn:YOUR_TURN_HOST:443?transport=tcp', username: '...', credential: '...' }
     ],
     maxChars: 20000,                  // per text message
-    maxFileBytes: 100 * 1024 * 1024,  // per file (the PC holds the whole file in memory until you download it)
-    chunk: 32 * 1024                  // bytes per encrypted file chunk
+    memMax: 512 * 1024 * 1024,        // biggest file a browser WITHOUT disk streaming can take (held in memory)
+    chunk: 64 * 1024                  // bytes per encrypted file chunk (sent as binary, no base64)
 };
 
 // ---------------------------------------------------------------- crypto core
@@ -288,9 +288,31 @@ function makeSession(sendKey, recvKey, sas) {
             sq = p.catch(() => { });
             return p;
         },
+        sendBin(conn, id, i, buf) {
+            const p = sq.then(async () => {
+                const n = sn, pt = new Uint8Array(20 + buf.byteLength);
+                pt.set(enc(id), 0); new DataView(pt.buffer).setUint32(16, i); pt.set(new Uint8Array(buf), 20);
+                const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce(n), additionalData: AAD }, sendKey, pt));
+                sn = n + 1;
+                const f = new Uint8Array(8 + ct.length), v = new DataView(f.buffer);
+                v.setUint32(0, Math.floor(n / 4294967296)); v.setUint32(4, n >>> 0); f.set(ct, 8);
+                conn.send(f.buffer);
+            });
+            sq = p.catch(() => { });
+            return p;
+        },
         open(wire) {
             const p = rq.then(async () => {
-                if (typeof wire !== 'string' || wire.length > 120000) throw new Error('bad frame');
+                if (typeof wire !== 'string') {
+                    const f = wire instanceof ArrayBuffer ? new Uint8Array(wire) : ArrayBuffer.isView(wire) ? new Uint8Array(wire.buffer, wire.byteOffset, wire.byteLength) : null;
+                    if (!f || f.length < 44 || f.length > 4194304) throw new Error('bad frame');
+                    const v = new DataView(f.buffer, f.byteOffset, f.byteLength);
+                    if (v.getUint32(0) * 4294967296 + v.getUint32(4) !== rn) throw new Error('bad sequence');
+                    const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce(rn), additionalData: AAD }, recvKey, f.subarray(8)));
+                    rn++;
+                    return { k: 'chunk', id: dec(pt.subarray(0, 16)), i: new DataView(pt.buffer, pt.byteOffset).getUint32(16), b: pt.subarray(20) };
+                }
+                if (wire.length > 120000) throw new Error('bad frame');
                 const m = JSON.parse(wire);
                 if (!m || m.n !== rn || typeof m.c !== 'string') throw new Error('bad sequence');
                 const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce(rn), additionalData: AAD }, recvKey, unb64u(m.c));
@@ -326,6 +348,8 @@ async function copyText(t) {
 const peerOptions = () => Object.assign({ debug: 0 }, CONFIG.peer, { config: { iceServers: CONFIG.ice } });
 const baseUrl = () => location.href.split('#')[0];
 const fmtSize = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB' : (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
+const fmtRate = (b) => fmtSize(b) + '/s';
+const fmtEta = (sec) => !isFinite(sec) || sec < 0 ? '…' : sec < 60 ? Math.ceil(sec) + ' s' : sec < 3600 ? Math.ceil(sec / 60) + ' min' : Math.floor(sec / 3600) + ' h ' + Math.ceil(sec % 3600 / 60) + ' min';
 const safeName = (s) => String(s).replace(/[\u0000-\u001f\u007f<>:"\/\\|?*]+/g, '_').replace(/^[.\s]+|[\s.]+$/g, '').slice(0, 120) || 'file';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let resumeHook = null;     // set by the sending page so a restored page reconnects instead of reloading
@@ -405,6 +429,38 @@ function note(text, bad) {
 function fatal(text) { setHead('Can’t start', ''); note(text, true); setNet('bad', 'Stopped'); }
 
 
+// Where an accepted file is written. Disk first (no size limit), memory only as a last resort.
+async function openSink(name, size) {
+    if (window.showSaveFilePicker) {           // must run inside the Accept click
+        try {
+            const h = await showSaveFilePicker({ suggestedName: name }), w = await h.createWritable();
+            return { kind: 'disk', write: (b) => w.write(b), close: async () => { await w.close(); return null; }, abort: async () => { try { await w.abort(); } catch (e) { } } };
+        } catch (e) { if (e && e.name === 'AbortError') return 'cancel'; }
+    }
+    try {
+        if (navigator.storage && navigator.storage.getDirectory && window.FileSystemFileHandle && FileSystemFileHandle.prototype.createWritable) {
+            const dir = await navigator.storage.getDirectory(), fn = 'h-' + b64u(rnd(9));
+            const h = await dir.getFileHandle(fn, { create: true }), w = await h.createWritable();
+            const rm = () => dir.removeEntry(fn).catch(() => { });
+            return { kind: 'temp', rm, write: (b) => w.write(b), close: async () => URL.createObjectURL(await h.getFile()), abort: async () => { try { await w.abort(); } catch (e) { } await rm(); } };
+        }
+    } catch (e) { }
+    if (size > CONFIG.memMax) return null;
+    const parts = [];
+    return { kind: 'mem', write: (b) => { parts.push(b); }, close: async () => URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' })), abort: async () => { parts.length = 0; } };
+}
+let wakeN = 0, wakeLock = null;      // keeps a phone awake while it is sending
+async function wake(d) {
+    wakeN = Math.max(0, wakeN + d);
+    try {
+        if (wakeN && !wakeLock && navigator.wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); }
+        else if (!wakeN && wakeLock) { const l = wakeLock; wakeLock = null; await l.release(); }
+    } catch (e) { }
+}
+async function cleanTemp() {
+    try { const d = await navigator.storage.getDirectory(); for await (const [n] of d.entries()) if (n.startsWith('h-')) await d.removeEntry(n).catch(() => { }); } catch (e) { }
+}
+
 // ---------------------------------------------------------------- shared: received items (hidden by default)
 function createInbox(container, o) {
     const mk = (tag, props) => Object.assign(document.createElement(tag), props);
@@ -418,6 +474,8 @@ function createInbox(container, o) {
     [['1', '1 min'], ['5', '5 min'], ['15', '15 min'], ['60', '1 hour'], ['0', 'Never']].forEach(([v, t]) => ttl.appendChild(mk('option', { value: v, textContent: t, selected: v === '15' })));
     bar.appendChild(mk('label')).append('Auto-delete after ', ttl);
     const clear = bar.appendChild(mk('button', { className: 'btn', type: 'button', textContent: 'Clear all' }));
+    const both = bar.appendChild(mk('button', { className: 'btn', type: 'button', textContent: 'Clear on both devices' }));
+    both.onclick = () => { if (!confirm('Clear everything on both devices?')) return; clear.onclick(); o.clearBoth(); };
     const list = mk('ol', { className: 'feed' });
     const empty = mk('p', { className: 'empty', textContent: 'Nothing received yet.' });
     container.append(mk('h2', { className: 'sec-title', textContent: o.title }), bar, list, empty);
@@ -427,17 +485,34 @@ function createInbox(container, o) {
     let items = [];
 
     function paintFile(it) {
-        if (it.metaEl) it.metaEl.textContent = it.failed ? 'Failed: ' + it.failed : fmtSize(it.size) + (it.done ? '' : ' · receiving ' + Math.floor(it.got / it.size * 100) + '%');
+        if (it.metaEl) it.metaEl.textContent = it.failed ? 'Failed: ' + it.failed : fmtSize(it.size) + (it.offer ? ' · wants to send you this file' : it.done ? (it.saved ? ' · saved to disk' : '') : ' · receiving ' + Math.floor(it.got / it.size * 100) + '%' + (it.t && it.t.t0 && it.got ? (() => { const r = it.got / ((Date.now() - it.t.t0) / 1000 + 0.001); return ' · ' + fmtRate(r) + ' · ' + fmtEta((it.size - it.got) / r) + ' left'; })() : ''));
         if (it.barEl) it.barEl.style.width = (it.done ? 100 : it.got / it.size * 100) + '%';
     }
     function drop(it) {
-        if (it.t) { const t = it.t; incoming.delete(t.id); t.parts = []; it.t = null; o.reply(t.conn, { k: 'nack', id: t.id, why: 'cancelled' }); }
+        if (it.t) { const t = it.t; incoming.delete(t.id); if (t.sink) t.sink.abort(); it.t = null; o.reply(t.conn, { k: 'nack', id: t.id, why: 'cancelled' }); }
         if (it.url) { URL.revokeObjectURL(it.url); it.url = null; }
+        if (it.rm) { it.rm(); it.rm = null; }
         it.text = ''; it.parts = null;
     }
     function failTransfer(t, why) {
-        incoming.delete(t.id); t.parts = []; t.it.t = null; t.it.failed = why;
+        incoming.delete(t.id); if (t.sink) t.sink.abort(); t.it.t = null; t.it.failed = why;
         o.reply(t.conn, { k: 'nack', id: t.id, why }); render();
+    }
+
+    // The receiving device decides: nothing is written until you press Accept.
+    async function accept(it) {
+        const t = it.t; if (!t || !t.offer) return;
+        const sink = await openSink(it.name, it.size);
+        if (!incoming.has(t.id)) { if (sink && sink !== 'cancel') sink.abort(); return; }   // the sender gave up meanwhile
+        if (sink === 'cancel') return;
+        if (!sink) { note('This browser can’t save a file this large. Use Chrome or Edge on a computer for no size limit.', true); return decline(it, 'size'); }
+        t.sink = sink; t.w = Promise.resolve(); t.t0 = t.last = Date.now(); t.offer = it.offer = false; it.saved = sink.kind === 'disk';
+        render(); o.reply(t.conn, { k: 'go', id: t.id });
+    }
+    function decline(it, why) {
+        const t = it.t; if (!t) return;
+        incoming.delete(t.id); it.t = null; items = items.filter((x) => x !== it);
+        o.reply(t.conn, { k: 'nack', id: t.id, why: why || 'declined' }); render();
     }
 
     // Everything is hidden by default. "Show" reveals one item at a time; unticking the box reveals all.
@@ -445,7 +520,7 @@ function createInbox(container, o) {
         list.innerHTML = '';
         empty.hidden = items.length > 0;
         items.forEach((it) => {
-            const hide = mask.checked && !it.shown;
+            const hide = !it.offer && mask.checked && !it.shown;
             const li = document.createElement('li');
             const foot = mk('div', { className: 'item-foot' });
             foot.appendChild(mk('time', { textContent: new Date(it.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) }));
@@ -453,13 +528,17 @@ function createInbox(container, o) {
                 const meta = mk('div', { className: 'file-meta' });
                 it.metaEl = meta; it.barEl = null;
                 li.append(mk('div', { className: 'file-name', textContent: hide ? '••••••••  (hidden file)' : it.name }), meta);
-                if (!it.done && !it.failed) {
+                if (!it.done && !it.failed && !it.offer) {
                     const mt = mk('div', { className: 'meter' });
                     const b = document.createElement('i'); mt.appendChild(b); li.appendChild(mt); it.barEl = b;
                 }
                 paintFile(it);
             } else {
                 li.appendChild(mk('pre', { textContent: hide ? '•'.repeat(Math.min(it.text.length, 24)) + '  (' + it.text.length + ' characters)' : it.text }));
+            }
+            if (it.offer) {
+                foot.append(mk('button', { className: 'btn primary', type: 'button', textContent: 'Accept', onclick: () => accept(it) }), mk('button', { className: 'btn', type: 'button', textContent: 'Decline', onclick: () => decline(it) }));
+                li.appendChild(foot); list.appendChild(li); return;
             }
             if (mask.checked) foot.appendChild(mk('button', { className: 'btn', type: 'button', textContent: it.shown ? 'Hide' : 'Show', onclick: () => { it.shown = !it.shown; render(); } }));
             if (it.file) {
@@ -474,6 +553,8 @@ function createInbox(container, o) {
         });
     }
 
+    // A transfer that gets no data for 60 s is stopped on both devices instead of hanging.
+    setInterval(() => { incoming.forEach((t) => { if (!t.offer && Date.now() - t.last > 60000) failTransfer(t, 'stalled'); }); }, 5000);
     mask.onchange = () => { items.forEach((it) => { it.shown = false; }); render(); };
     clear.onclick = () => { items.slice().forEach(drop); items = []; render(); };
     document.addEventListener('visibilitychange', () => { if (!document.hidden) document.title = 'Handoff'; });
@@ -508,41 +589,46 @@ function createInbox(container, o) {
             const nack = (why) => o.reply(conn, { k: 'nack', id: m.id, why });
             if (incoming.has(m.id) || seen.has(m.id)) return nack('duplicate');
             if (!(await o.secure(conn))) return nack('insecure');
-            if (!Number.isSafeInteger(m.size) || m.size < 1 || m.size > CONFIG.maxFileBytes) return nack('size');
+            if (!Number.isSafeInteger(m.size) || m.size < 1) return nack('size');
             if (typeof m.name !== 'string' || m.n !== Math.ceil(m.size / CONFIG.chunk)) return nack('invalid');
-            if (incoming.size >= 3) return nack('busy');
+            if (incoming.size >= 5) return nack('busy');
             o.accepted(conn);
-            const it = { file: true, name: safeName(m.name), size: m.size, got: 0, done: false, at: Date.now(), shown: false };
-            const t = { id: m.id, conn, it, parts: [], next: 0 };
+            const it = { file: true, offer: true, name: safeName(m.name), size: m.size, got: 0, done: false, at: Date.now(), shown: false };
+            const t = { id: m.id, conn, it, offer: true, next: 0, w: null, sink: null, err: null };
             it.t = t; incoming.set(m.id, t);
             items.unshift(it); render();
+            if (document.hidden) document.title = '● File offer — Handoff';
         },
-        chunk(conn, m) {
+        async chunk(conn, m) {
             const t = incoming.get(m.id);
-            if (!t || t.conn !== conn) return;
+            if (!t || t.conn !== conn || t.offer) return;
             const n = Math.ceil(t.it.size / CONFIG.chunk);
             const want = m.i === n - 1 ? t.it.size - CONFIG.chunk * (n - 1) : CONFIG.chunk;
-            let bytes = null;
-            if (m.i === t.next && m.i < n && typeof m.d === 'string') { try { bytes = unb64u(m.d); } catch (e) { } }
-            if (!bytes || bytes.length !== want) return failTransfer(t, 'corrupt or out-of-order data');
-            t.parts.push(bytes); t.next++; t.it.got += bytes.length;
-            paintFile(t.it);
+            if (m.i !== t.next || m.i >= n || !m.b || m.b.length !== want) return failTransfer(t, 'corrupt or out-of-order data');
+            t.next++; t.it.got += m.b.length; t.last = Date.now();
+            t.w = t.w.then(() => t.sink.write(m.b)).catch((e) => { t.err = e; });
+            if (t.next % 8 === 0 || t.next === n) paintFile(t.it);
+            if (t.next % 32 === 0 && t.next < n) { await t.w; o.reply(conn, { k: 'cr', id: t.id, n: t.next }); }   // credit: tells the sender how much is safely written
         },
         async fileEnd(conn, m) {
             const t = incoming.get(m.id);
             if (!t || t.conn !== conn) return;
             const it = t.it, n = Math.ceil(it.size / CONFIG.chunk);
+            if (t.offer) { incoming.delete(t.id); items = items.filter((x) => x !== it); it.t = null; render(); return; }   // sender gave up before we accepted
             if (t.next !== n || it.got !== it.size) return failTransfer(t, 'incomplete');
+            await t.w;
+            if (t.err) return failTransfer(t, 'could not write the file');
+            let url = null;
+            try { url = await t.sink.close(); } catch (e) { return failTransfer(t, 'could not finish saving'); }
             incoming.delete(t.id);
-            it.url = URL.createObjectURL(new Blob(t.parts, { type: 'application/octet-stream' }));
-            it.done = true; it.t = null; t.parts = [];
-            seen.add(t.id);
+            it.url = url; it.rm = t.sink.rm || null; it.done = true; it.t = null; seen.add(t.id);
             render();
             await o.reply(conn, { k: 'ack', id: t.id });
             if (document.hidden) document.title = '● New file — Handoff';
-            note('Received a file. ' + (mask.checked ? 'Press Show, then Download to save it.' : 'Press Download to save it.') + ' Only open files you sent yourself.');
+            note(it.saved ? 'File saved to the place you chose.' : 'Received a file. ' + (mask.checked ? 'Press Show, then Download to save it.' : 'Press Download to save it.') + ' Only open files you sent yourself.');
             setTimeout(() => note(''), 6000);
         },
+        clearAll() { clear.onclick(); },
         failConn(conn) { incoming.forEach((t) => { if (t.conn === conn) failTransfer(t, 'connection lost'); }); },
         wipe() { items.slice().forEach(drop); items = []; incoming.clear(); render(); }
     };
@@ -550,13 +636,15 @@ function createInbox(container, o) {
 
 // ---------------------------------------------------------------- shared: sending text and files
 function refusal(why) {
-    const T = { insecure: 'Other device: link not secure', size: 'Other device: file too large', busy: 'Other device busy, try again', cancelled: 'Cancelled on other device', duplicate: 'Other device: duplicate' };
+    const T = { insecure: 'Other device: link not secure', size: 'Other device can’t store a file this large', stalled: 'Other device stopped receiving', declined: 'Other device declined the file', busy: 'Other device busy, try again', cancelled: 'Cancelled on other device', duplicate: 'Other device: duplicate' };
     return (typeof why === 'string' && Object.prototype.hasOwnProperty.call(T, why) && T[why]) || 'Refused by other device';
 }
 // o.link() returns { conn, sess } for the live connection (or null); o.verify(conn) runs the live security checks.
 function createOutbox(o) {
     const pending = new Map();     // text id -> status element
     const waiters = new Map();     // file id -> callback for the other device's ack or nack
+    const gos = new Map();         // file id -> callback for the other device's accept
+    const acks = new Map();        // file id -> chunks the other device has safely written
     let queue = Promise.resolve();
 
     function logRow(label) {
@@ -587,35 +675,55 @@ function createOutbox(o) {
         return true;
     }
 
-    // Files are read in slices, so a large file never sits fully in memory.
+    // The other device must accept first. Then the file is read in slices, so it never sits fully in memory.
     async function sendFile(file) {
         const st = logRow(file.name + ' · ' + fmtSize(file.size));
         st.textContent = 'Waiting…';
         const fail = (t) => { st.className = 'st bad'; st.textContent = t; };
         if (file.size < 1) return fail('Empty file');
-        if (file.size > CONFIG.maxFileBytes) return fail('Over ' + fmtSize(CONFIG.maxFileBytes));
         const r = await live();
         if (!r.l) return fail(r.err === 'blocked' ? 'Blocked: not secure' : 'Not connected');
         const c = r.l.conn, s = r.l.sess, id = b64u(rnd(12)), n = Math.ceil(file.size / CONFIG.chunk);
         const alive = () => { const l = o.link(); return !!l && l.conn === c; };
-        let result = null;
+        let result = null, started = false;
         waiters.set(id, (x) => { result = x; });
+        gos.set(id, () => { started = true; });
+        acks.set(id, 0); wake(1);
         const put = (obj) => s.send(c, obj);
         try {
             await put({ k: 'file', id, name: file.name, size: file.size, n });
+            st.textContent = 'Waiting for the other device to accept…';
+            for (let w = 0; w < 2400 && !started && !result && alive(); w++) await sleep(50);
+            if (!started) {
+                if (!result) { try { await put({ k: 'fend', id }); } catch (e) { } }
+                return fail(result ? refusal(result.why) : alive() ? 'Not accepted in time' : 'Interrupted');
+            }
+            const read = (i) => file.slice(i * CONFIG.chunk, (i + 1) * CONFIG.chunk).arrayBuffer();
+            let next = read(0); const t0 = Date.now();
             for (let i = 0; i < n && !result; i++) {
                 if (!alive()) { try { await put({ k: 'fend', id }); } catch (e) { } return fail('Interrupted'); }
-                while (c.open && !result && ((c.bufferSize || 0) > 4 || (c.dataChannel && c.dataChannel.bufferedAmount > 1048576))) await sleep(25);
-                const buf = await file.slice(i * CONFIG.chunk, (i + 1) * CONFIG.chunk).arrayBuffer();
-                await put({ k: 'chunk', id, i, d: b64u(buf) });
-                st.textContent = 'Sending ' + Math.floor((i + 1) / n * 100) + '%';
+                while (c.open && !result && ((c.bufferSize || 0) > 4 || (c.dataChannel && c.dataChannel.bufferedAmount > 8388608))) await sleep(10);
+                let ca = acks.get(id) || 0, ct0 = Date.now();      // at most 256 chunks (16 MB) ahead of the receiver's disk
+                while (c.open && !result && alive() && i - (acks.get(id) || 0) >= 256) {
+                    await sleep(10);
+                    const a = acks.get(id) || 0;
+                    if (a !== ca) { ca = a; ct0 = Date.now(); }
+                    else if (Date.now() - ct0 > 60000) { try { await put({ k: 'fend', id }); } catch (e) { } return fail('Other device stopped responding'); }
+                }
+                const buf = await next;
+                if (i + 1 < n) next = read(i + 1);        // read the next slice while this one is sent
+                await s.sendBin(c, id, i, buf);
+                if (i % 8 === 0 || i === n - 1) {
+                    const done = Math.min(file.size, (i + 1) * CONFIG.chunk), rate = done / ((Date.now() - t0) / 1000 + 0.001), wr = Math.min(file.size, (acks.get(id) || 0) * CONFIG.chunk);
+                    st.textContent = 'Sending ' + Math.floor(done / file.size * 100) + '% · ' + fmtRate(rate) + ' · ' + fmtEta((file.size - done) / rate) + ' left · saved by other device ' + Math.floor(wr / file.size * 100) + '%';
+                }
             }
             if (!result) {
                 await put({ k: 'fend', id });
-                for (let w = 0; w < 400 && !result && alive(); w++) await sleep(50);   // wait up to 20 s for the other device to confirm
+                for (let w = 0; w < 2400 && !result && alive(); w++) await sleep(50);   // the other device may need time to finish writing
             }
         } catch (e) { return fail('Could not send'); }
-        finally { waiters.delete(id); }
+        finally { waiters.delete(id); gos.delete(id); acks.delete(id); wake(-1); }
         if (result && result.ok) { st.className = 'st ok'; st.textContent = 'Delivered'; }
         else fail(result ? refusal(result.why) : 'Not confirmed');
     }
@@ -632,6 +740,9 @@ function createOutbox(o) {
 
     return {
         sendText, addFiles,
+        go(id) { if (gos.has(id)) gos.get(id)(); },
+        cr(id, n) { if (acks.has(id)) acks.set(id, n); },
+        clearLog() { o.list.innerHTML = ''; pending.clear(); },
         enable(on) { o.sendBtn.disabled = o.pickBtn.disabled = !on; },
         ack(id) {
             if (pending.has(id)) { const el = pending.get(id); pending.delete(id); el.className = 'st ok'; el.textContent = 'Delivered'; }
@@ -830,7 +941,8 @@ async function startReceiver() {
         title: 'Received from phone', autocopy: true,
         reply: (c, obj) => reply(c, obj),
         secure: (c) => secure(c),
-        accepted: () => { }              // only a connection that passed the 'hi' checks is ever trusted
+        accepted: () => { },             // only a connection that passed the 'hi' checks is ever trusted
+        clearBoth: async () => { out.clearLog(); const c = Array.from(authed).pop(); if (c) await reply(c, { k: 'clr' }); }
     });
     // Send text and files back to the phone over the same encrypted connection.
     const out = createOutbox({
@@ -841,7 +953,6 @@ async function startReceiver() {
         },
         verify: (c) => secure(c)
     });
-    $('pc-limit').textContent = fmtSize(CONFIG.maxFileBytes);
 
     async function showPairing() {
         const pair = await newPair(), ps = rnd(16);
@@ -909,6 +1020,9 @@ async function startReceiver() {
         if (m.k === 'rsok') { if (authed.has(conn) && pr.rs && !pr.done) burnCode(); return; }
         if (!authed.has(conn)) return;        // data only counts from a connection that completed the 'hi' checks
         if (m.k === 'msg' && typeof m.id === 'string' && typeof m.text === 'string') return inbox.text(conn, m);
+        if (m.k === 'go' && typeof m.id === 'string') { out.go(m.id); return; }
+        if (m.k === 'cr' && typeof m.id === 'string' && Number.isSafeInteger(m.n)) { out.cr(m.id, m.n); return; }
+        if (m.k === 'clr') { inbox.clearAll(); out.clearLog(); note('The phone cleared everything on both devices.'); setTimeout(() => note(''), 4000); return; }
         if (m.k === 'file') return inbox.fileStart(conn, m);
         if (m.k === 'chunk') return inbox.chunk(conn, m);
         if (m.k === 'fend') return inbox.fileEnd(conn, m);
@@ -918,8 +1032,9 @@ async function startReceiver() {
 
     // Frames arrive strictly in order. The first is the phone's one-off public key (plain), the rest are sealed.
     async function handle(conn, st, d) {
-        if (typeof d !== 'string' || d.length > 120000) throw new Error('bad frame');
+        if (typeof d === 'string' && d.length > 120000) throw new Error('bad frame');
         if (st.sess) { const m0 = await st.sess.open(d); st.last = Date.now(); return onMsg(conn, m0); }
+        if (typeof d !== 'string') throw new Error('bad frame');
         const m = JSON.parse(d);
         if (m && typeof m.h === 'string') {
             if (st.bits) throw new Error('duplicate hello');
@@ -1049,7 +1164,6 @@ async function startSender(tx) {
     $('tx').hidden = false; $('rx').hidden = true;
     $('rotate').hidden = true; $('forget').hidden = false;
     setHead('Connecting to your PC…', '');
-    $('limit').textContent = fmtSize(CONFIG.maxFileBytes);
     const pcPub = await importPub(tx.pub);
     let salt = tx.salt;                       // the one-time pairing secret, until the PC hands over a reconnect secret
     const box = $('box'), sendBtn = $('send'), pasteBtn = $('paste'), pickBtn = $('pick'), fileIn = $('files'), sentList = $('sent');
@@ -1062,7 +1176,8 @@ async function startSender(tx) {
         title: 'Received from PC',
         reply: async (cn, obj) => { if (cn !== conn || !sess) return; try { await sess.send(cn, obj); } catch (e) { } },
         secure: () => verify(),
-        accepted: () => { }
+        accepted: () => { },
+        clearBoth: async () => { out.clearLog(); if (conn && sess) { try { await sess.send(conn, { k: 'clr' }); } catch (e) { } } }
     });
     const out = createOutbox({
         box, sendBtn, pickBtn, fileIn, list: sentList,
@@ -1149,8 +1264,14 @@ async function startSender(tx) {
                 await inbox.text(c, m);
             } else if (m.k === 'file') {
                 await inbox.fileStart(c, m);
+            } else if (m.k === 'cr' && typeof m.id === 'string' && Number.isSafeInteger(m.n)) {
+                out.cr(m.id, m.n);
+            } else if (m.k === 'go' && typeof m.id === 'string') {
+                out.go(m.id);
+            } else if (m.k === 'clr') {
+                inbox.clearAll(); out.clearLog(); note('The PC cleared everything on both devices.'); setTimeout(() => note(''), 4000);
             } else if (m.k === 'chunk') {
-                inbox.chunk(c, m);
+                await inbox.chunk(c, m);
             } else if (m.k === 'fend') {
                 await inbox.fileEnd(c, m);
             }
@@ -1260,7 +1381,7 @@ async function startSender(tx) {
 
 // ---------------------------------------------------------------- boot
 async function boot() {
-    initPanel();
+    initPanel(); cleanTemp();
     if (!window.crypto || !crypto.subtle) { fatal('Your browser only allows encryption on HTTPS pages (or localhost). Open this page over HTTPS.'); return; }
     if (typeof Peer === 'undefined') { fatal('The connection library didn’t load. Check your network and reload.'); return; }
     // A page restored from the back/forward cache has lost its connection. The phone reconnects with the keys it still holds;
